@@ -54,6 +54,12 @@ CATALOG: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/revoke", "description": "撤销指定 {role}；已领稿角色锁定不可撤销"},
     {"method": "GET", "path": "/api/claim", "description": "领取最靠前的可领句，返回 seq/role/voice/text；无则 line=null"},
     {"method": "GET", "path": "/api/lines", "description": "分页查看已闭合台词 ?status=all|pending|delivered"},
+    {"method": "POST", "path": "/api/dict/feed", "description": "分块上传 PLS 发音词典（body 即一个 UTF-8 XML 字节块，可任意切分）"},
+    {"method": "POST", "path": "/api/dict/finish", "description": "收尾词典上传；成功才整本替换活动词典"},
+    {"method": "POST", "path": "/api/dict/cancel", "description": "丢弃本次词典上传（活动词典不变）"},
+    {"method": "GET", "path": "/api/dict/state", "description": "词典状态（活动/暂存词条数、上传进度、待补句数）"},
+    {"method": "GET", "path": "/api/dict/preview", "description": "分页预览补录清单：读稿有变的已领句（?after_seq=&limit=）"},
+    {"method": "POST", "path": "/api/rerecord/claim", "description": "领走序号最小的待补句，返回 seq/原音色/新读稿（别名 /api/rerecord）"},
     {"method": "POST", "path": "/api/reset", "description": "清空默认会话（测试用）"},
     {"method": "POST", "path": "/api/sessions", "description": "创建隔离会话，body 可选 {voices, roles}"},
 ]
@@ -386,6 +392,61 @@ class RadioPlayHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise SessionError("BAD_REQUEST", "序号必须是整数", 400) from exc
                 self._send_json(200, {"line": session.get_line(seq)})
+                return
+
+            # ---- pronunciation dictionary -------------------------------------
+            if action == "/dict/feed":
+                if method != "POST":
+                    raise SessionError("METHOD_NOT_ALLOWED", "dict/feed 仅支持 POST", 405)
+                self._pump_body_to(lambda chunk: session.dict_feed(chunk))
+                self._send_json(200, session.dict_state())
+                return
+
+            if action == "/dict/finish":
+                if method != "POST":
+                    raise SessionError("METHOD_NOT_ALLOWED", "dict/finish 仅支持 POST", 405)
+                self._read_json_body()  # drain optional JSON body
+                self._send_json(200, session.dict_finish())
+                return
+
+            if action == "/dict/cancel":
+                if method != "POST":
+                    raise SessionError("METHOD_NOT_ALLOWED", "dict/cancel 仅支持 POST", 405)
+                self._read_json_body()
+                self._send_json(200, session.dict_cancel())
+                return
+
+            if action == "/dict/state":
+                if method != "GET":
+                    raise SessionError("METHOD_NOT_ALLOWED", "dict/state 仅支持 GET", 405)
+                self._send_json(200, session.dict_state())
+                return
+
+            if action in ("/dict/preview", "/dict/changes", "/rerecord/preview"):
+                if method != "GET":
+                    raise SessionError("METHOD_NOT_ALLOWED", "预览接口仅支持 GET", 405)
+                after = int(query.get("after_seq", ["0"])[0] or 0)
+                limit = int(query.get("limit", ["100"])[0] or 100)
+                self._send_json(200, session.dict_preview(after, limit))
+                return
+
+            if action in ("/rerecord/claim", "/rerecord", "/rerecords/claim",
+                          "/dict/rerecord", "/dict/rerecord/claim",
+                          "/re-record/claim", "/re_record/claim"):
+                if method not in ("GET", "POST"):
+                    raise SessionError("METHOD_NOT_ALLOWED",
+                                       "补录领取支持 GET/POST", 405)
+                wait = 0.0
+                if method == "GET":
+                    if "wait" in query:
+                        try:
+                            wait = float(query["wait"][0])
+                        except ValueError as exc:
+                            raise SessionError("BAD_REQUEST", "wait 必须是秒数", 400) from exc
+                else:
+                    body = self._read_json_body()
+                    wait = float(body.get("wait", 0) or 0)
+                self._send_json(200, session.rerecord_claim(wait=wait))
                 return
 
             # ---- reset -----------------------------------------------------------

@@ -5,6 +5,10 @@
 在导演随时指定/撤销的过程中，只把**已闭合且该角色音色在所有可行配法中都唯一**
 的台词按原序号顺序发给合成端；并发操作等价于串行，每句只发一次。
 
+此外，服务按会话维护一本**发音词典**：导演可分块上传 UTF-8 PLS XML
+（如把「单于」改读「蝉于」），上传中即可分页预览受影响的已领句，收尾成功后
+整本替换词典，合成端再通过补录接口按序号逐句领走带新朗读稿的台词。
+
 纯 Python 标准库实现（`http.server` + `xml.parsers.expat` + `sqlite3`），
 无第三方依赖，可用 Docker Compose 一键启动。
 
@@ -25,6 +29,13 @@
 | 逐字节/拆开标签实体与整块一致 | 增量解析等价性由 28 个单测 + 57 项黑盒自检覆盖（逐字节、每一切点、随机切分对比 `ElementTree` 整块结果） |
 | XML 出错或收尾截断即报错停收；已闭合台词仍可领取 | 解析错误置会话 `error` 状态，后续喂入返回 409；已闭合行落库，claim 不受影响 |
 | 块长/句长固定时内存不随积压句数增长 | 闭合台词写入 SQLite 磁盘队列（页缓存限 2 MiB），解析器只保留当前句；10 万句压测 RSS 稳定在 ~25 MiB（2 万→10 万句增长 0.1 MiB） |
+| 按会话维护发音词典，初始为空，分块上传 UTF-8 PLS XML | `POST /api/dict/feed`（expat 增量解析，字节块任意切分）+ `POST /api/dict/finish`；活动/暂存两套词典落 SQLite，每会话独立 |
+| 每个 lexeme 一对非空 grapheme/alias，同词取最后一条 | PLS 语法校验（缺元素、空值、嵌套、裸文本一律 400）；暂存表按 grapheme 主键 upsert |
+| 别名替换原词；重叠起点靠前优先、同起点最长优先、别名不再替换 | `radio_play/lexicon.py::apply_reading`，单句按位置建最长匹配表 |
+| 每闭合一个 lexeme 即可分页预览补录清单 | 上传中按**暂存**词典实时预览；只列读稿有变的已领句，给 seq 与新旧读稿，keyset 分页 |
+| 上传期间仍按旧词典领稿/补录；收尾成功才整本替换 | claim/rerecord 只读**活动**词典；`dict/finish` 在单事务内整表替换并重建补录队列，出错/截断只丢弃本次上传 |
+| 补录每次领走序号最小的待补句，返回 seq、原音色、新读稿 | `POST /api/rerecord/claim` 走持久化 `rerecord_queue`（SQLite 主键表），按 seq 弹出 |
+| 逐字节/任意切分与整块一致；内存不随句数或词条数增长 | 3000 词条 + 6000 句压测：上传 0.04s、预览 0.02s、补录取空 6s，RSS 全流程 ~25 MiB 持平 |
 | Docker Compose 启动 | 根目录 `Dockerfile` + `docker-compose.yml`，健康检查内置 |
 
 ---
@@ -214,7 +225,109 @@ POST /api/claim                 # body 可选 {"wait": 0}
 `UPDATE lines SET delivered=1 ... WHERE seq=? AND delivered=0`，
 rowcount 必须为 1；随后把该角色音色固化为锁。并发领取不会重复发送。
 
-### 3.5 观察与维护
+### 3.5 发音词典与补录（PLS）
+
+导演要把「单于」改读「蝉于」，但不想手工翻找要补录的台词。服务按会话维护一本
+发音词典：**初始为空**，以分块 UTF-8 PLS XML 上传，收尾成功后整本替换。
+
+**词典结构（PLS 子集）：**
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<lexicon version="1.0"
+         xmlns="http://www.w3.org/2005/01/pronunciation-lexicon"
+         xml:lang="zh-CN">
+  <lexeme>
+    <grapheme>单于</grapheme>
+    <alias>蝉于</alias>
+  </lexeme>
+</lexicon>
+```
+
+- 根元素必须是 `lexicon`（容忍命名空间前缀，如 `pls:lexicon`）；其下只能有
+  `lexeme`；每个 `lexeme` 必须且只能含一对**非空** `grapheme` 与 `alias`，
+  更深的嵌套、重复子元素、裸文本均报 `400 LEX_GRAMMAR_ERROR`。
+- 同一个 `grapheme` 出现多次时，**最后一条生效**（暂存表按 grapheme 主键 upsert）。
+- 替换规则：用别名整体替换原词；多个匹配重叠时**起点靠前的优先**，同一取点
+  **最长的优先**；别名产出的文本不再参与后续替换。
+
+**分块上传（块边界任意，可逐字节）：**
+
+```
+POST /api/dict/feed          # body 即一个 UTF-8 XML 字节块（同 /api/feed 的分块语义）
+POST /api/dict/finish        # 收尾：解析通过才整本替换活动词典
+POST /api/dict/cancel        # 可选：丢弃本次上传，活动词典不变
+GET  /api/dict/state         # 活动/暂存词条数、上传进度、待补句数
+```
+
+- 首个 `dict/feed` 自动开启一次新上传并清空上次残留的暂存数据；每个 `</lexeme>`
+  闭合即落 SQLite 暂存表，立即可用于预览。
+- **上传期间一切领取仍按旧的活动词典进行**（包括 `/api/claim` 与补录）；预览随
+  暂存词条实时更新。
+- `dict/finish` 成功时在**单事务**内清空旧活动词典并拷入暂存词典（整本替换、
+  对外只有旧/新两个可见状态），随后重建补录队列；XML 错误或截断返回
+  `400 LEX_PARSE_ERROR / LEX_TRUNCATED`，**只丢弃本次上传**，活动词典不变。
+- 没有进行中的上传就 `finish` 返回 `400 DICT_NO_UPLOAD`；进程重启会清掉未收尾
+  的暂存数据，活动词典与补录队列保留（队列在启动时按活动词典自动对账重建）。
+
+**分页预览补录清单：**
+
+```
+GET /api/dict/preview?after_seq=0&limit=100     # 别名：/api/dict/changes
+```
+
+只列**已领取且新读稿与旧读稿不同**的句子（未领句永远不出现）。旧读稿以该句
+**最近一次领取（含补录）**时记录的读稿为准；上传中 `dictionary="staging"`，
+收尾后为 `"active"`。响应：
+
+```json
+{
+  "dictionary": "active",
+  "after_seq": 0, "limit": 100,
+  "next_after_seq": 7,          // 下一页游标；无更多时为 null
+  "has_more": true, "total": 13,
+  "items": [
+    {
+      "seq": 3,
+      "old_reading": "单于入朝，拜见大单于。",
+      "new_reading": "蝉于入朝，拜见大蝉于。",
+      "text": "单于入朝，拜见大单于。",
+      "role": "甲"
+    }
+  ]
+}
+```
+
+**补录领取：**
+
+```
+POST /api/rerecord/claim        # 别名 /api/rerecord（也支持 GET、?wait= 长轮询）
+```
+
+每次领走**序号最小**的待补句，返回 `seq`、**原音色** `voice`、旧读稿与新读稿：
+
+```json
+{
+  "ok": true,
+  "line": {
+    "seq": 3, "role": "甲", "voice": "v1",
+    "text": "单于入朝，拜见大单于。",
+    "old_reading": "单于入朝，拜见大单于。",
+    "new_reading": "蝉于入朝，拜见大蝉于。",
+    "reading": "蝉于入朝，拜见大蝉于。"
+  }
+}
+```
+
+领取后该句的「最近读稿」更新为新读稿并移出补录队列；只有**下一次词典替换**再次
+改变其读稿时才会重新入队。队列取空返回
+`{"line": null, "reason": "NO_RERECORD_PENDING"}`。
+
+> `/api/claim` 的原有契约不变，仍返回解码原文 `text`；在有词典时额外附带
+> `reading`（等同 `reading_text` / `spoken_text`）作为该句的朗读稿，词典为空时
+> 与 `text` 完全相同。
+
+### 3.6 观察与维护
 
 ```
 GET  /api/lines?status=all|pending|delivered&after_seq=0&limit=100
@@ -259,10 +372,15 @@ GET  /healthz
 - 每条 `</line>` 闭合后立即把 `(seq, role, text)` 写入 SQLite
   （`data/<session>.db`，WAL、2 MiB 缓存），内存中不保留台词列表；
   领取只做单行/索引点查。因此在块长与最长句长固定时，进程内存与积压句数无关。
+- 发音词典同样落盘：活动词典 `dict_active`、上传暂存 `dict_staging`、补录队列
+  `rerecord_queue` 均为 SQLite 表。增量 PLS 解析器只保留当前 lexeme；暂存写入
+  按固定 256 条批量提交，队列按固定 512 行分页重建，因此内存也不随词条数或
+  待补句数增长。补录领取是队列表的索引弹出（最低 seq），不再扫描全部台词。
 - HTTP 层以 64 KiB 循环读取请求体，支持 `Content-Length` 与
   `Transfer-Encoding: chunked`；`/api/script` 边收边解析，不缓存整段剧本。
 - 压测：`scripts/memory_check.py 100000`（固定 8 KiB 块、约 90 字节/句）：
-  2 万句时 VmRSS 25.1 MiB，10 万句时 25.2 MiB，增长 0.1 MiB，结论 PASS。
+  2 万句时 VmRSS 25.1 MiB，10 万句时 25.2 MiB，增长 0.1 MiB；词典阶段
+  （千级词条 + 全量补录队列）RSS 增长约 1 MiB，结论 PASS。
 
 ---
 
@@ -280,19 +398,22 @@ GET  /healthz
 ## 7. 测试与自检
 
 ```bash
-# 单元/集成测试（28 个，含解析等价性、求解器、顺序/锁定/并发、重启恢复、HTTP）
+# 单元/集成测试（57 个，含解析等价性、求解器、顺序/锁定/并发、重启恢复、
+# PLS 词典分块/预览/补录/有界内存、HTTP）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
-# 先启动服务（8080），再跑 57 项黑盒场景自检
+# 先启动服务（8080），再跑 92 项黑盒场景自检（含完整发音词典/补录流程）
 python3 run.py &
 python3 scripts/selftest.py http://127.0.0.1:8080
 
-# 内存有界性压测（会自行在 18091 端口拉起临时服务）
+# 内存有界性压测（会自行在 18091 端口拉起临时服务；含词典阶段 RSS 采样）
 python3 scripts/memory_check.py 100000
 ```
 
 `tests/test_core.py` 的解析等价性把同一剧本按整块、逐字节、
 固定 1..8 字节块、60 组随机切点喂入，与 `xml.etree.ElementTree` 整块解析结果逐句比对；
+`tests/test_dictionary.py` 对同一 PLS 文档做逐字节、每一切点与 40 组随机切分的
+等价性校验，并覆盖同词末条优先、别名不二次替换、重叠规则、补录分页/并发/重启恢复；
 `tests/test_http.py` 用真实 HTTP 覆盖逐字节 POST、chunked 上传、
 409/400 错误路径、会话隔离与长轮询。
 
@@ -327,6 +448,23 @@ curl -s -i -X POST $BASE/api/assign -H 'Content-Type: application/json' \
 # 7) 已领稿的甲不能换音色
 curl -s -X POST $BASE/api/assign -H 'Content-Type: application/json' \
   -d '{"role":"甲","voice":"v2"}'
+
+# 8) 发音词典：把「单于」改读「蝉于」（分块上传，这里整块示例）
+cat > dict.pls <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<lexicon xmlns="http://www.w3.org/2005/01/pronunciation-lexicon" xml:lang="zh-CN">
+  <lexeme><grapheme>单于</grapheme><alias>蝉于</alias></lexeme>
+</lexicon>
+XML
+# 也可切成任意小块逐块 POST（每块一个请求，块边界无要求）
+curl -s -X POST $BASE/api/dict/feed --data-binary @dict.pls \
+  -H 'Content-Type: application/octet-stream'
+curl -s $BASE/api/dict/preview            # 收尾前：按暂存词典预览补录清单
+curl -s -X POST $BASE/api/dict/finish     # 成功才整本替换
+
+# 9) 补录：每次领走序号最小的待补句，带原音色与新读稿
+curl -s -X POST $BASE/api/rerecord/claim
+curl -s "$BASE/api/dict/preview?after_seq=0&limit=100"
 ```
 
 ## 9. 目录结构
@@ -341,11 +479,15 @@ curl -s -X POST $BASE/api/assign -H 'Content-Type: application/json' \
 │   ├── config.py           # 配置加载/归一化/开场可行性校验
 │   ├── assignment.py       # 二分图匹配 + 全可行配法确定性判定
 │   ├── parser.py            # 增量 UTF-8/XML 解析与剧本语法校验
-│   ├── store.py            # SQLite 磁盘队列（有界内存）
-│   ├── session.py          # 会话状态机、串行锁、领取/锁定/拒绝语义
+│   ├── lexicon.py           # 增量 PLS 词典解析 + 别名替换/重叠规则引擎
+│   ├── store.py            # SQLite 磁盘队列、活动/暂存词典、补录队列（有界内存）
+│   ├── session.py          # 会话状态机、串行锁、领取/锁定/词典/补录语义
 │   └── server.py           # stdlib HTTP 路由与请求体分块读取
-├── tests/                  # 28 个 unittest（核心 + HTTP）
+├── tests/
+│   ├── test_core.py         # 剧本解析/求解器/领稿/并发/重启（28 个）
+│   ├── test_dictionary.py   # PLS 解析/替换引擎/词典工作流/补录/内存（29 个）
+│   └── test_http.py         # 真实 HTTP 端到端
 └── scripts/
-    ├── selftest.py         # 57 项黑盒场景自检
-    └── memory_check.py     # 10 万句内存增长压测
+    ├── selftest.py         # 92 项黑盒场景自检（含发音词典全流程）
+    └── memory_check.py     # 大积压 + 大词典的内存增长压测
 ```

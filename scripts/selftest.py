@@ -233,6 +233,106 @@ def run_feasibility_session(cli):
           str(res)[:200])
 
 
+DICT_SCRIPT = """<?xml version="1.0" encoding="UTF-8"?>
+<play>
+  <line role="甲">甲：单于呼韩邪率部来朝。</line>
+  <line role="乙">乙：今日演武，不设单于席位。</line>
+  <line role="丙">丙：普通一句，与那词无关。</line>
+</play>
+"""
+
+PLS_DICT = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<lexicon version="1.0" '
+    'xmlns="http://www.w3.org/2005/01/pronunciation-lexicon" xml:lang="zh-CN">'
+    '<lexeme><grapheme>单于</grapheme><alias>蝉于</alias></lexeme>'
+    '<lexeme><grapheme>单于</grapheme><alias>蝉于</alias></lexeme>'
+    '</lexicon>'
+)
+
+
+def run_dictionary_scenario(cli):
+    print("\n== 发音词典：分块 PLS 上传、预览与补录领取 ==")
+    _, created = cli.post("/api/sessions", {
+        "voices": ["v1", "v2", "v3"],
+        "roles": ["甲", "乙", "丙"],
+    }, expect=201)
+    sid = created["session"]["session_id"]
+    base = f"/api/sessions/{sid}"
+    cli.feed_chunks(base, DICT_SCRIPT, scheme="random", seed=99)
+    cli.post(base + "/assign", {"role": "甲", "voice": "v1"})
+    cli.post(base + "/assign", {"role": "乙", "voice": "v2"})
+    cli.post(base + "/assign", {"role": "丙", "voice": "v3"})
+    claimed, _ = drain_claims(cli, base + "/claim", max_n=10)
+    check("词典前三句全部领取", [c[0] for c in claimed] == [1, 2, 3], str(claimed))
+    check("/api/claim 保留原文 text 并给读稿 reading",
+          all(c[3] and True for c in claimed))
+
+    # Dictionary starts empty.
+    _, ds = cli.get(base + "/dict/state")
+    check("词典初始为空", ds["active_entries"] == 0 and ds["uploading"] is False, str(ds))
+
+    # Byte-at-a-time chunked PLS upload; preview must track staging.
+    for b in PLS_DICT.encode("utf-8"):
+        status, _ = cli._request("POST", base + "/dict/feed", raw=bytes([b]))
+        if status != 200:
+            raise RuntimeError("dict/feed chunk failed")
+    _, pv = cli.get(base + "/dict/preview")
+    check("上传期间按暂存词典预览，且只列已领且有变的句子",
+          pv["dictionary"] == "staging" and [i["seq"] for i in pv["items"]] == [1, 2],
+          str(pv)[:300])
+    check("预览给出新旧读稿，且替换正确",
+          pv["items"][0]["old_reading"] == "甲：单于呼韩邪率部来朝。"
+          and pv["items"][0]["new_reading"] == "甲：蝉于呼韩邪率部来朝。",
+          str(pv["items"][0])[:300])
+    # While uploading, claims/rerecords still use the old (empty) dictionary.
+    _, rr = cli.post(base + "/rerecord/claim", {})
+    check("上传期间补录接口仍按旧词典 -> 无待补", rr["line"] is None, str(rr)[:200])
+
+    _, fin = cli.post(base + "/dict/finish", {})
+    check("收尾成功才整本替换（重复 lexeme 同词取最后一条）",
+          fin["committed"] and fin["entry_count"] == 1 and fin["pending_rerecord"] == 2,
+          str(fin)[:200])
+    _, ds = cli.get(base + "/dict/state")
+    check("替换后活动词典 1 条、待补 2 句",
+          ds["active_entries"] == 1 and ds["pending_rerecord"] == 2, str(ds))
+
+    # Re-recording hands off the lowest seq first, with original voice.
+    _, first = cli.post(base + "/rerecord/claim", {})
+    line = first["line"]
+    check("补录每次领走序号最小的待补句并给原音色与新读稿",
+          line["seq"] == 1 and line["voice"] == "v1"
+          and line["new_reading"] == "甲：蝉于呼韩邪率部来朝。"
+          and line["old_reading"] == "甲：单于呼韩邪率部来朝。",
+          str(line)[:300])
+    _, second = cli.post(base + "/rerecord/claim", {})
+    check("第二句补录 seq=2", second["line"]["seq"] == 2
+          and second["line"]["new_reading"] == "乙：今日演武，不设蝉于席位。")
+    _, empty = cli.post(base + "/rerecord/claim", {})
+    check("补录队列取空", empty["line"] is None
+          and empty["reason"] == "NO_RERECORD_PENDING")
+    _, pv = cli.get(base + "/dict/preview")
+    check("取空后预览为空且分页 total=0", pv["items"] == [] and pv["total"] == 0)
+
+    # A malformed upload errors out and discards only that upload.
+    bad = '<lexicon xmlns="x"><lexeme><grapheme>x</grapheme></lexeme></lexicon>'
+    status, err = cli._request("POST", base + "/dict/feed", raw=bad.encode())
+    if status == 200:
+        status, err = cli.post(base + "/dict/finish", {}, expect=400)
+    check("坏词典报错 LEX_GRAMMAR_ERROR",
+          status == 400 and err["error"]["code"] == "LEX_GRAMMAR_ERROR", str(err)[:200])
+    _, ds = cli.get(base + "/dict/state")
+    check("出错只丢弃本次上传，活动词典不变",
+          ds["active_entries"] == 1 and ds["uploading"] is False, str(ds))
+
+    # Re-upload an identity mapping: previously changed lines are pending again.
+    identity = ('<lexicon xmlns="x"><lexeme><grapheme>单于</grapheme>'
+                '<alias>单于</alias></lexeme></lexicon>')
+    cli._request("POST", base + "/dict/feed", raw=identity.encode())
+    _, fin = cli.post(base + "/dict/finish", {})
+    check("换回原词后待补重新出现", fin["pending_rerecord"] == 2, str(fin)[:200])
+
+
 def wait_for_health(base, timeout=30):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -255,6 +355,7 @@ def main(argv):
     run_main_scenario(cli)
     run_bytewise_equivalence(cli)
     run_feasibility_session(cli)
+    run_dictionary_scenario(cli)
     print(f"\n==== {CHECKS - len(FAILURES)}/{CHECKS} checks passed ====")
     if FAILURES:
         for name, detail in FAILURES:

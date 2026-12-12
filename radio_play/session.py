@@ -16,6 +16,11 @@ from typing import Any, Optional
 
 from .assignment import determined_voices, effective_forced, feasible
 from .config import DEFAULT_SPOOL_DIR, load_config, normalize_config
+from .lexicon import (
+    LexiconParseError,
+    LexiconStreamParser,
+    apply_reading,
+)
 from .parser import PlayParseError, PlayStreamParser
 from .store import LineStore
 
@@ -79,6 +84,16 @@ class Session:
         self.created_at = time.time()
         self.finished_at: Optional[float] = None
 
+        # Pronunciation dictionary upload state.  The *active* dictionary is
+        # what claim/rerecord use; a chunked upload accumulates into a
+        # separate *staging* dictionary and only replaces the active one on
+        # a successful finish.  Previews during an upload read staging.
+        self.lex_parser: Optional[LexiconStreamParser] = None
+        self.uploading = False
+        self.upload_bytes = 0
+        self.upload_lexemes = 0
+        self.dict_version = 0  # bumped on every successful whole-dict swap
+
         self._recover_from_spool()
 
     def _recover_from_spool(self) -> None:
@@ -100,6 +115,10 @@ class Session:
                 # voice as a forced constraint anyway (it is what was sent).
                 entry["allowed"] = list(dict.fromkeys(entry["allowed"] + [voice]))
                 entry["lock"] = voice
+        # A crash between the dictionary swap and its queue rebuild would
+        # leave a stale (or empty) re-recording queue on disk.  Reconcile it
+        # against the committed dictionary; an empty dictionary yields none.
+        self._rebuild_rerecord_queue_locked()
 
     # -- parser sink (invoked with the condition lock held) ----------------
 
@@ -368,9 +387,12 @@ class Session:
         seq = int(row["seq"])
         role = row["role"]
         voice = settled[role]
+        # claim keeps the original ``text`` and additionally returns the
+        # reading script produced by the currently committed dictionary.
+        reading = self._reading_locked(row["text"], "dict_active")
 
         # SQL-level once-only guard plus the process-wide lock.
-        if not self.store.mark_delivered(seq, voice):
+        if not self.store.mark_delivered(seq, voice, reading):
             return None
 
         # A claimed role can never change timbre again: freeze the exact
@@ -389,7 +411,306 @@ class Session:
             "voice_id": voice,
             "voice_label": self.voice_labels.get(voice, voice),
             "text": row["text"],
+            "reading": reading,
+            "reading_text": reading,
+            "spoken_text": reading,
         }
+
+    # -- pronunciation dictionary ------------------------------------------
+
+    def _reading_locked(self, text: str, table: str) -> str:
+        """Reading script for ``text`` under active or staging dictionary."""
+        entries = self.store.matching_entries(text, table)
+        if not entries:
+            return text
+        return apply_reading(text, entries)
+
+    def _reset_upload_locked(self) -> None:
+        self.lex_parser = None
+        self.uploading = False
+        self.upload_bytes = 0
+        self.upload_lexemes = 0
+
+    def _fail_upload_locked(self, exc: LexiconParseError, stage: str) -> SessionError:
+        # Errors only discard the current upload; the committed dictionary
+        # stays exactly as it was.
+        self.store.discard_staging()
+        self._reset_upload_locked()
+        info = exc.to_dict()
+        info["stage"] = stage
+        self._cv.notify_all()
+        return SessionError(
+            exc.code, exc.message, status=400, details={"error": info}
+        )
+
+    def on_lexeme(self, grapheme: str, alias: str) -> None:
+        """Lexicon parser sink: every closed lexeme is persisted at once."""
+        self.store.upsert_staging(grapheme, alias)
+        self.upload_lexemes += 1
+
+    def dict_feed(self, chunk: bytes) -> dict[str, Any]:
+        """Append one raw PLS XML byte chunk to the in-progress upload.
+
+        The first chunk opens a fresh upload and clears any leftover staging
+        data, so a failed upload never leaks into the next attempt.
+        """
+        with self._cv:
+            if not self.uploading:
+                self.store.begin_staging()
+                self.lex_parser = LexiconStreamParser(self)
+                self.uploading = True
+                self.upload_bytes = 0
+                self.upload_lexemes = 0
+            try:
+                assert self.lex_parser is not None
+                self.lex_parser.feed(chunk)
+            except LexiconParseError as exc:
+                raise self._fail_upload_locked(exc, stage="feed") from exc
+            self.upload_bytes += len(chunk)
+            self._cv.notify_all()
+            return {
+                "ok": True,
+                "session_id": self.id,
+                **self._dict_state_locked(),
+            }
+
+    def dict_finish(self) -> dict[str, Any]:
+        """Close the upload; on success replace the whole active dictionary."""
+        with self._cv:
+            if not self.uploading or self.lex_parser is None:
+                raise SessionError(
+                    "DICT_NO_UPLOAD",
+                    "没有进行中的词典上传；请先用 /api/dict/feed 分块送入 PLS XML",
+                    status=400,
+                )
+            try:
+                self.lex_parser.finish()
+            except LexiconParseError as exc:
+                raise self._fail_upload_locked(exc, stage="finish") from exc
+
+            entry_count = self.store.commit_staging()
+            self.dict_version += 1
+            # Capture upload stats, then flip the session view: the staging
+            # table is now empty and subsequent reads target the active table.
+            result_lexemes = self.upload_lexemes
+            upload_bytes = self.upload_bytes
+            self._reset_upload_locked()
+            # Rebuild the re-recording queue once per whole-dictionary swap.
+            pending = self._rebuild_rerecord_queue_locked()
+            result = {
+                "ok": True,
+                "session_id": self.id,
+                "committed": True,
+                "entry_count": entry_count,
+                "lexemes_seen": result_lexemes,
+                "bytes_received": upload_bytes,
+                "dict_version": self.dict_version,
+                "pending_rerecord": pending,
+            }
+            self._cv.notify_all()
+            return result
+
+    def dict_cancel(self) -> dict[str, Any]:
+        """Discard the current upload without touching the active dictionary."""
+        with self._cv:
+            self.store.discard_staging()
+            self._reset_upload_locked()
+            self._cv.notify_all()
+            return {"ok": True, "session_id": self.id, "cancelled": True,
+                    **self._dict_state_locked()}
+
+    def _rebuild_rerecord_queue_locked(self) -> int:
+        """Recompute which delivered lines change under the active dict.
+
+        Delivered lines are scanned in bounded pages and stale seqs are
+        appended in fixed-size batches, so neither the scan nor the queue
+        rebuild grows process memory with the number of lines.
+        """
+        self.store.clear_rerecord_queue()
+        batch: list[int] = []
+        after = 0
+        while True:
+            rows = self.store.delivered_window(after, 512)
+            if not rows:
+                break
+            for row in rows:
+                seq = int(row["seq"])
+                after = seq
+                old_reading = row["last_reading"]
+                if old_reading is None:
+                    continue
+                if self._reading_locked(row["text"], "dict_active") != old_reading:
+                    batch.append(seq)
+                    if len(batch) >= 256:
+                        self.store.append_rerecord_queue(batch)
+                        batch = []
+        if batch:
+            self.store.append_rerecord_queue(batch)
+        return self.store.rerecord_queue_count()
+
+    def dict_preview(self, after_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+        """Paginated re-recording list under the current candidate dictionary.
+
+        While an upload is open the *staging* dictionary (every lexeme closed
+        so far, last-write-wins) is previewed; after the swap the committed
+        dictionary drives the persistent re-recording queue.  Only delivered
+        lines whose reading changes are returned; the old reading is the
+        script of their most recent hand-off (claim or re-record).
+        """
+        with self._cv:
+            after = max(0, int(after_seq))
+            page_size = max(1, min(int(limit), 1000))
+
+            if not self.uploading:
+                # Committed dictionary: read straight from the durable queue.
+                seqs = self.store.rerecord_queue_window(after, page_size)
+                items = [self._preview_item_locked(seq, "dict_active") for seq in seqs]
+                has_more = bool(seqs) and self.store.rerecord_queue_has_after(seqs[-1])
+                return {
+                    "ok": True,
+                    "session_id": self.id,
+                    "dictionary": "active",
+                    "after_seq": after,
+                    "limit": page_size,
+                    "next_after_seq": seqs[-1] if has_more else None,
+                    "has_more": has_more,
+                    "total": self.store.rerecord_queue_count(),
+                    "items": items,
+                    "changes": items,
+                }
+
+            # In-progress upload: evaluate against the staging dictionary.
+            # Delivered lines are scanned in bounded pages; no per-line list
+            # is retained beyond the requested page.
+            items: list[dict[str, Any]] = []
+            cursor = after
+            total = 0
+            while True:
+                rows = self.store.delivered_window(cursor, page_size)
+                if not rows:
+                    break
+                for row in rows:
+                    cursor = int(row["seq"])
+                    old_reading = row["last_reading"]
+                    if old_reading is None:
+                        continue
+                    new_reading = self._reading_locked(row["text"], "dict_staging")
+                    if new_reading == old_reading:
+                        continue
+                    total += 1
+                    if len(items) < page_size:
+                        items.append({
+                            "seq": int(row["seq"]),
+                            "old_reading": old_reading,
+                            "new_reading": new_reading,
+                            "old_reading_text": old_reading,
+                            "new_reading_text": new_reading,
+                            "text": row["text"],
+                            "role": row["role"],
+                        })
+            has_more = total > len(items)
+            return {
+                "ok": True,
+                "session_id": self.id,
+                "dictionary": "staging",
+                "after_seq": after,
+                "limit": page_size,
+                "next_after_seq": items[-1]["seq"] if has_more else None,
+                "has_more": has_more,
+                "total": total,
+                "items": items,
+                "changes": items,
+            }
+
+    def _preview_item_locked(self, seq: int, table: str) -> dict[str, Any]:
+        row = self.store.get_line(seq)
+        if row is None:  # pragma: no cover - queue is kept consistent
+            raise SessionError("LINE_NOT_FOUND", f"没有序号为 {seq} 的台词", 404)
+        old_reading = row["last_reading"]
+        new_reading = self._reading_locked(row["text"], table)
+        return {
+            "seq": seq,
+            "old_reading": old_reading,
+            "new_reading": new_reading,
+            "old_reading_text": old_reading,
+            "new_reading_text": new_reading,
+            "text": row["text"],
+            "role": row["role"],
+        }
+
+    def rerecord_claim(self, wait: float = 0.0) -> dict[str, Any]:
+        """Hand off the lowest-seq delivered line still needing re-recording.
+
+        Uses the *committed* dictionary (an in-progress upload never affects
+        claim/rerecord until it finishes).  Each hand-off refreshes the line's
+        stored reading and removes it from the durable queue, so the same
+        line reappears only after a later dictionary swap changes it again.
+        """
+        wait = max(0.0, min(float(wait or 0.0), 30.0))
+        deadline = time.monotonic() + wait
+        with self._cv:
+            while True:
+                line = self._rerecord_once_locked()
+                if line is not None:
+                    return {"ok": True, "line": line}
+                remaining = deadline - time.monotonic()
+                if wait <= 0 or remaining <= 0:
+                    return {
+                        "ok": True,
+                        "line": None,
+                        "reason": "NO_RERECORD_PENDING",
+                        "session": self._snapshot_locked(),
+                    }
+                self._cv.wait(timeout=min(0.5, remaining))
+
+    def _rerecord_once_locked(self) -> Optional[dict[str, Any]]:
+        # One indexed pop from the durable queue (lowest seq first).
+        seq = self.store.pop_earliest_rerecord()
+        if seq is None:
+            return None
+        row = self.store.get_line(seq)
+        if row is None:  # pragma: no cover - defensive
+            return None
+        old_reading = row["last_reading"]
+        new_reading = self._reading_locked(row["text"], "dict_active")
+        if not self.store.mark_rerecorded(seq, new_reading):
+            return None  # pragma: no cover - serialised lock makes this safe
+        self._cv.notify_all()
+        voice = row["voice"]
+        return {
+            "seq": seq,
+            "original_seq": seq,
+            "index": seq,
+            "role": row["role"],
+            "voice": voice,
+            "voice_id": voice,
+            "voice_label": self.voice_labels.get(voice, voice),
+            "text": row["text"],
+            "old_reading": old_reading,
+            "new_reading": new_reading,
+            "reading": new_reading,
+            "reading_text": new_reading,
+            "spoken_text": new_reading,
+        }
+
+    def _dict_state_locked(self) -> dict[str, Any]:
+        # During an upload, claim/rerecord still run on the active dictionary,
+        # so the reported pending count tracks the durable active queue;
+        # staging-driven numbers live in the preview response.
+        return {
+            "uploading": self.uploading,
+            "upload_bytes": self.upload_bytes,
+            "staging_lexemes": self.upload_lexemes,
+            "staging_entries": self.store.staging_count() if self.uploading else 0,
+            "active_entries": self.store.active_count(),
+            "dict_version": self.dict_version,
+            "pending_rerecord": self.store.rerecord_queue_count(),
+        }
+
+    def dict_state(self) -> dict[str, Any]:
+        with self._cv:
+            return {"ok": True, "session_id": self.id,
+                    **self._dict_state_locked()}
 
     # -- observation / maintenance -----------------------------------------
 
@@ -437,6 +758,7 @@ class Session:
             "voices": [dict(v) for v in self.voices],
             "role_voices": {name: list(e["allowed"]) for name, e in self.roles.items()},
             "roles": roles_out,
+            "dictionary": self._dict_state_locked(),
             "stats": {
                 "received_bytes": self.bytes_received,
                 "closed_lines": counts["closed"],
@@ -477,6 +799,8 @@ class Session:
             self.seq_counter = 0
             self.bytes_received = 0
             self.finished_at = None
+            self._reset_upload_locked()
+            self.dict_version = 0
             self._cv.notify_all()
             return {"ok": True, "session_id": self.id, "reset": True}
 

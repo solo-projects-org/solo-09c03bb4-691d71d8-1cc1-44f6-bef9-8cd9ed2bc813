@@ -136,9 +136,69 @@ def main(argv):
         first, last = rss_samples[targets[0]], rss_samples[n]
         growth_mib = (last - first) / 1024 if first and last else -1
         print(f"RSS growth {targets[0]} -> {n} lines: {growth_mib:.1f} MiB")
+
+        # ---- dictionary phase: many lexemes + a large re-record queue -----
+        # Deliver every line (one role -> one voice), then upload a big PLS
+        # lexicon whose shared entry changes every line.  RSS must stay flat
+        # across the upload, the whole-dict swap and queue draining.
+        dict_rss = {}
+        post_json(base, "/api/assign", {"role": "甲", "voice": "v1"})
+        for _ in range(n + 1):
+            claimed = get_json(base, "/api/claim")["line"]
+            if claimed is None:
+                break
+        rss_after_claim = rss_kib(pid)
+
+        n_entries = max(1000, n // 10)
+        head = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<lexicon xmlns="http://www.w3.org/2005/01/pronunciation-lexicon">'
+            '<lexeme><grapheme>台词</grapheme><alias>台辞</alias></lexeme>'
+        ).encode()
+        tail = b"</lexicon>"
+        body = "".join(
+            f"<lexeme><grapheme>词{i:06d}</grapheme>"
+            f"<alias>替{i:06d}</alias></lexeme>" for i in range(n_entries)
+        ).encode()
+        doc = head + body + tail
+        buf = bytearray(doc)
+        while buf:
+            piece = bytes(buf[:CHUNK])
+            del buf[:CHUNK]
+            post_raw(base, "/api/dict/feed", piece)
+        dict_rss["uploaded"] = rss_kib(pid)
+        finished = post_json(base, "/api/dict/finish")
+        dict_rss["swapped"] = rss_kib(pid)
+        pending = finished["pending_rerecord"]
+        print(f"dictionary: entries={n_entries + 1} pending_rerecord={pending}")
+
+        # Drain half the queue, sample RSS, then drain the rest.
+        drained = 0
+        target_half = max(1, pending // 2)
+        while drained < target_half:
+            if post_json(base, "/api/rerecord/claim", {})["line"] is None:
+                break
+            drained += 1
+        dict_rss["half_drained"] = rss_kib(pid)
+        while post_json(base, "/api/rerecord/claim", {})["line"] is not None:
+            pass
+        dict_rss["drained"] = rss_kib(pid)
+        print("RSS samples (KiB) across dictionary phase:")
+        for label, value in dict_rss.items():
+            print(f"  {label:>12s}  VmRSS={value} KiB "
+                  f"({(value or 0) / 1024:.1f} MiB)")
+
+        dict_growth = ((dict_rss["drained"] or 0) - (rss_after_claim or 0)) / 1024
+        print(f"RSS growth across dictionary phase: {dict_growth:.1f} MiB")
         # Generous thresholds: Python + SQLite baseline with bounded caches;
-        # per-line retention must not scale with backlog.
-        ok = last is not None and last < 200 * 1024 and growth_mib < 60
+        # neither line count nor entry count may inflate the heap.
+        ok_lines = last is not None and last < 200 * 1024 and growth_mib < 60
+        ok_dict = (
+            dict_rss["drained"] is not None
+            and dict_rss["drained"] < 220 * 1024
+            and dict_growth < 80
+        )
+        ok = ok_lines and ok_dict
         print("MEMORY CHECK:", "PASS" if ok else "REVIEW (inspect numbers)")
         return 0 if ok else 1
     finally:
