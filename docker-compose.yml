@@ -1,0 +1,30 @@
+services:
+  radio-play-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: radio-play-claim:latest
+    container_name: radio-play-claim
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      # Override the roster/voice catalog by mounting a custom config and
+      # pointing RADIO_CONFIG at it, e.g. via a compose override or env.
+      - HOST=0.0.0.0
+      - PORT=8080
+      - RADIO_CONFIG=/app/config.json
+      - RADIO_SPOOL_DIR=/app/data
+    volumes:
+      # Spooled closed lines (SQLite) live outside the container layer so
+      # backlog growth never touches the process heap.
+      - radio-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      start_period: 2s
+      retries: 10
+
+volumes:
+  radio-data:
